@@ -30,15 +30,23 @@ const SETTINGS_KEY = 'noise_recorder_settings_v1';
 function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
-    if (!raw) return { ...DEFAULT_SETTINGS };
+    if (!raw) return { ...DEFAULT_SETTINGS, locationProfiles: {} };
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    const merged: AppSettings = { ...DEFAULT_SETTINGS, ...parsed };
+    const merged: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      showDbWatermark: parsed.showDbWatermark ?? true,
+      locationProfiles:
+        parsed.locationProfiles && typeof parsed.locationProfiles === 'object'
+          ? { ...parsed.locationProfiles }
+          : {},
+    };
     if (!merged.locationLabel || merged.locationLabel === '3F-B室 客廳朝向玄關門') {
       merged.locationLabel = DEFAULT_SETTINGS.locationLabel;
     }
     return merged;
   } catch {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, locationProfiles: {} };
   }
 }
 
@@ -73,6 +81,7 @@ class NoiseRecorderApp {
   private recStartedAt: number | null = null;
   private recTimerInterval: number | null = null;
   private batteryWatchdogTimer: number | null = null;
+  private standbyBrightnessSyncTimer: number | null = null;
   private isTogglingRecording = false;
   private sessionEvents: NoiseEvent[] = [];
 
@@ -112,6 +121,7 @@ class NoiseRecorderApp {
 
     this.powerSaver = new PowerSaver(getEl('global-dimmer'), {
       onWakeLockChange: (active, supported) => this.renderWakeLockBadge(active, supported),
+      onStandbyChange: (active) => this.handleStandbyStateChange(active),
     });
 
     this.bindEvents();
@@ -131,7 +141,20 @@ class NoiseRecorderApp {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         void this.refreshBatteryProtectionStatus();
+        if (this.powerSaver.isBlackoutStandby()) {
+          void this.syncStandbySystemBrightness();
+        }
       }
+    });
+
+    window.addEventListener('focus', () => {
+      if (this.powerSaver.isBlackoutStandby()) {
+        void this.syncStandbySystemBrightness();
+      }
+    });
+
+    androidBridge.onSystemBrightnessChange((status) => {
+      this.applySyncedBrightnessToUi(status.brightness, status.canWriteSettings);
     });
 
     if (androidBridge.isAndroidApp()) {
@@ -160,9 +183,39 @@ class NoiseRecorderApp {
       });
     });
 
-    // One-tap OLED blackout standby curtain
+    // One-tap OLED blackout standby curtain & system-synced brightness controls
     getEl('btn-standby-curtain').addEventListener('click', () => {
       this.powerSaver.setBlackoutStandby(true);
+      getEl('standby-brightness-panel').hidden = true;
+      void this.syncStandbySystemBrightness();
+    });
+    getEl('btn-standby-brightness-toggle').addEventListener('click', () => {
+      const panel = getEl('standby-brightness-panel');
+      panel.hidden = !panel.hidden;
+      if (!panel.hidden) {
+        void this.syncStandbySystemBrightness();
+      }
+    });
+    const standbyBrightSlider = getEl<HTMLInputElement>('standby-brightness-slider');
+    standbyBrightSlider.addEventListener('input', () => {
+      void this.applyStandbySystemBrightness(Number(standbyBrightSlider.value));
+    });
+    getEl('btn-standby-bright-down').addEventListener('click', () => {
+      const next = Math.max(1, Number(standbyBrightSlider.value) - 10);
+      void this.applyStandbySystemBrightness(next);
+    });
+    getEl('btn-standby-bright-up').addEventListener('click', () => {
+      const next = Math.min(100, Number(standbyBrightSlider.value) + 10);
+      void this.applyStandbySystemBrightness(next);
+    });
+    document.querySelectorAll<HTMLButtonElement>('.standby-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = Number(btn.dataset.bright ?? '50');
+        void this.applyStandbySystemBrightness(val);
+      });
+    });
+    getEl('btn-standby-write-settings').addEventListener('click', () => {
+      void androidBridge.requestWriteSettingsPermission();
     });
 
     // Camera / Mic controls
@@ -175,7 +228,7 @@ class NoiseRecorderApp {
       void this.connectRealCameraAndMic();
     });
 
-    // Location preset dropdown & custom label
+    // Location preset dropdown, custom label & dB watermark toggle
     const locSelect = getEl<HTMLSelectElement>('location-preset-select');
     const locInput = getEl<HTMLInputElement>('location-label-input');
     locSelect.addEventListener('change', () => {
@@ -188,12 +241,43 @@ class NoiseRecorderApp {
         locInput.value = locSelect.value;
         saveSettings(this.settings);
         this.compositor.updateSettings(this.settings);
+        this.applyLocationProfileIfExists(locSelect.value, true);
+        this.syncLocationProfileStatus();
       }
     });
     locInput.addEventListener('input', () => {
       this.settings.locationLabel = locInput.value;
       saveSettings(this.settings);
       this.compositor.updateSettings(this.settings);
+      this.syncLocationProfileStatus();
+    });
+    locInput.addEventListener('change', () => {
+      const trimmed = locInput.value.trim();
+      if (trimmed) {
+        this.settings.locationLabel = trimmed;
+        locInput.value = trimmed;
+        saveSettings(this.settings);
+        this.compositor.updateSettings(this.settings);
+        this.applyLocationProfileIfExists(trimmed, true);
+        this.syncLocationProfileStatus();
+      }
+    });
+
+    const dbWatermarkToggle = getEl<HTMLInputElement>('toggle-db-watermark');
+    dbWatermarkToggle.addEventListener('change', () => {
+      this.settings.showDbWatermark = dbWatermarkToggle.checked;
+      saveSettings(this.settings);
+      this.compositor.updateSettings(this.settings);
+      this.showToast(
+        dbWatermarkToggle.checked
+          ? '已開啟影片分貝數值與分貝計浮水印'
+          : '已關閉影片分貝數值與分貝計（保留時間與位置浮水印）',
+        false,
+      );
+    });
+
+    getEl('btn-save-location-profile').addEventListener('click', () => {
+      this.saveCurrentLocationProfile();
     });
 
     // Recording mode selector
@@ -229,6 +313,7 @@ class NoiseRecorderApp {
       this.settings.thresholdDb = Number(threshSlider.value);
       saveSettings(this.settings);
       this.syncThresholdDisplays();
+      this.syncLocationProfileStatus();
       this.detector.updateSettings(this.settings);
       this.compositor.updateSettings(this.settings);
     });
@@ -238,6 +323,7 @@ class NoiseRecorderApp {
       this.settings.deltaThresholdDb = Number(deltaSlider.value);
       saveSettings(this.settings);
       this.syncThresholdDisplays();
+      this.syncLocationProfileStatus();
       this.detector.updateSettings(this.settings);
     });
 
@@ -274,6 +360,7 @@ class NoiseRecorderApp {
       this.settings.calibrationOffsetDb = val;
       getEl('setting-calibration-val').textContent = `+${val} dB`;
       saveSettings(this.settings);
+      this.syncLocationProfileStatus();
       this.detector.updateSettings(this.settings);
     });
 
@@ -971,6 +1058,7 @@ class NoiseRecorderApp {
 
   private syncAllControlsFromSettings(): void {
     this.syncLocationControls();
+    getEl<HTMLInputElement>('toggle-db-watermark').checked = this.settings.showDbWatermark;
     getEl<HTMLInputElement>('threshold-db-slider').value = String(this.settings.thresholdDb);
     getEl<HTMLInputElement>('delta-db-slider').value = String(this.settings.deltaThresholdDb);
 
@@ -985,23 +1073,189 @@ class NoiseRecorderApp {
 
     this.syncModeButtons();
     this.syncThresholdDisplays();
+    this.syncLocationProfileStatus();
     this.syncEstimatedMb();
     document.querySelectorAll<HTMLInputElement>('input[type="range"]').forEach(updateSliderFill);
   }
 
+  private syncLocationSelectOptions(): string[] {
+    const locSelect = getEl<HTMLSelectElement>('location-preset-select');
+    const savedNames = Object.keys(this.settings.locationProfiles);
+    const knownLocations: string[] = [...LOCATION_PRESETS];
+    for (const name of savedNames) {
+      if (name && !knownLocations.includes(name)) {
+        knownLocations.push(name);
+      }
+    }
+
+    locSelect.innerHTML = '';
+    for (const name of knownLocations) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      const hasProfile = Boolean(this.settings.locationProfiles[name]);
+      const defaultTag = name === LOCATION_PRESETS[0] ? ' (預設)' : '';
+      opt.textContent = hasProfile ? `${name}${defaultTag} ★已存閾值` : `${name}${defaultTag}`;
+      locSelect.appendChild(opt);
+    }
+
+    const customOpt = document.createElement('option');
+    customOpt.value = '__custom__';
+    customOpt.textContent = '✏️ 自訂輸入其他位置...';
+    locSelect.appendChild(customOpt);
+    return knownLocations;
+  }
+
   private syncLocationControls(): void {
+    const knownLocations = this.syncLocationSelectOptions();
     const locSelect = getEl<HTMLSelectElement>('location-preset-select');
     const locInput = getEl<HTMLInputElement>('location-label-input');
-    const isPreset = (LOCATION_PRESETS as readonly string[]).includes(this.settings.locationLabel);
-    if (isPreset) {
-      locSelect.value = this.settings.locationLabel;
+    const trimmed = this.settings.locationLabel.trim();
+    if (knownLocations.includes(trimmed)) {
+      locSelect.value = trimmed;
       locInput.hidden = true;
-      locInput.value = this.settings.locationLabel;
+      locInput.value = trimmed;
     } else {
       locSelect.value = '__custom__';
       locInput.hidden = false;
       locInput.value = this.settings.locationLabel;
     }
+  }
+
+  private applyLocationProfileIfExists(locationName: string, notify: boolean): void {
+    const key = locationName.trim();
+    if (!key) return;
+    const profile = this.settings.locationProfiles[key];
+    if (!profile) return;
+
+    this.settings.thresholdDb = profile.thresholdDb;
+    this.settings.deltaThresholdDb = profile.deltaThresholdDb;
+    this.settings.calibrationOffsetDb = profile.calibrationOffsetDb;
+    saveSettings(this.settings);
+
+    const threshSlider = getEl<HTMLInputElement>('threshold-db-slider');
+    const deltaSlider = getEl<HTMLInputElement>('delta-db-slider');
+    const calSlider = getEl<HTMLInputElement>('setting-calibration');
+    threshSlider.value = String(profile.thresholdDb);
+    deltaSlider.value = String(profile.deltaThresholdDb);
+    calSlider.value = String(profile.calibrationOffsetDb);
+    getEl('setting-calibration-val').textContent = `+${profile.calibrationOffsetDb} dB`;
+    updateSliderFill(threshSlider);
+    updateSliderFill(deltaSlider);
+    updateSliderFill(calSlider);
+
+    this.syncThresholdDisplays();
+    this.detector.updateSettings(this.settings);
+    this.compositor.updateSettings(this.settings);
+
+    if (notify) {
+      this.showToast(
+        `已載入「${key}」儲存閾值 (${profile.thresholdDb} dB / +${profile.deltaThresholdDb} dB)`,
+        false,
+      );
+    }
+  }
+
+  private saveCurrentLocationProfile(): void {
+    const key = this.settings.locationLabel.trim();
+    if (!key) {
+      this.showToast('請先輸入或選擇拍攝位置名稱再儲存', true);
+      return;
+    }
+
+    this.settings.locationLabel = key;
+    this.settings.locationProfiles[key] = {
+      thresholdDb: this.settings.thresholdDb,
+      deltaThresholdDb: this.settings.deltaThresholdDb,
+      calibrationOffsetDb: this.settings.calibrationOffsetDb,
+      savedAt: Date.now(),
+    };
+    saveSettings(this.settings);
+    this.syncLocationControls();
+    this.syncLocationProfileStatus();
+    this.compositor.updateSettings(this.settings);
+    this.showToast(
+      `已儲存「${key}」專屬閾值 (${this.settings.thresholdDb} dB / +${this.settings.deltaThresholdDb} dB)`,
+      false,
+    );
+  }
+
+  private syncLocationProfileStatus(): void {
+    const key = this.settings.locationLabel.trim() || '未指定位置';
+    getEl('profile-location-name').textContent = `📍 ${key}`;
+    const statusEl = getEl('profile-save-status');
+    const profile = this.settings.locationProfiles[key];
+    if (!profile) {
+      statusEl.textContent = '尚未儲存此位置專屬閾值（調整後點擊右側儲存）';
+      return;
+    }
+
+    const isExactMatch =
+      profile.thresholdDb === this.settings.thresholdDb &&
+      profile.deltaThresholdDb === this.settings.deltaThresholdDb &&
+      profile.calibrationOffsetDb === this.settings.calibrationOffsetDb;
+
+    if (isExactMatch) {
+      statusEl.textContent = `✅ 已套用此位置設定 (${profile.thresholdDb} dB / +${profile.deltaThresholdDb} dB)`;
+    } else {
+      statusEl.textContent = `⚠ 數值已變更（原存 ${profile.thresholdDb} dB / +${profile.deltaThresholdDb} dB），請按右側儲存`;
+    }
+  }
+
+  private handleStandbyStateChange(active: boolean): void {
+    if (this.standbyBrightnessSyncTimer !== null) {
+      window.clearInterval(this.standbyBrightnessSyncTimer);
+      this.standbyBrightnessSyncTimer = null;
+    }
+    if (active) {
+      void this.syncStandbySystemBrightness();
+      this.standbyBrightnessSyncTimer = window.setInterval(() => {
+        if (this.powerSaver.isBlackoutStandby()) {
+          void this.syncStandbySystemBrightness();
+        }
+      }, 1000);
+    }
+  }
+
+  private applySyncedBrightnessToUi(brightness: number, canWriteSettings: boolean): void {
+    const slider = getEl<HTMLInputElement>('standby-brightness-slider');
+    if (slider.dataset.dragging !== 'true') {
+      slider.value = String(brightness);
+      updateSliderFill(slider);
+      getEl('standby-brightness-val').textContent = `${brightness}%`;
+    }
+    this.renderStandbyBrightnessPermissionBtn(canWriteSettings);
+  }
+
+  private renderStandbyBrightnessPermissionBtn(canWriteSettings: boolean): void {
+    const btn = getEl<HTMLButtonElement>('btn-standby-write-settings');
+    if (!androidBridge.isAndroidApp()) {
+      btn.hidden = true;
+      return;
+    }
+    btn.hidden = false;
+    if (canWriteSettings) {
+      btn.classList.add('granted');
+      btn.textContent = '⚙ 前往系統設定管理／取消亮度控制權限';
+    } else {
+      btn.classList.remove('granted');
+      btn.textContent = '🔓 授權同步控制手機系統亮度';
+    }
+  }
+
+  private async syncStandbySystemBrightness(): Promise<void> {
+    const status = await androidBridge.getSystemBrightness();
+    this.applySyncedBrightnessToUi(status.brightness, status.canWriteSettings);
+  }
+
+  private async applyStandbySystemBrightness(pct: number): Promise<void> {
+    const clamped = Math.max(1, Math.min(100, Math.round(pct)));
+    const slider = getEl<HTMLInputElement>('standby-brightness-slider');
+    slider.value = String(clamped);
+    updateSliderFill(slider);
+    getEl('standby-brightness-val').textContent = `${clamped}%`;
+
+    const res = await androidBridge.setSystemBrightness(clamped);
+    this.renderStandbyBrightnessPermissionBtn(res.canWriteSettings);
   }
 
   private syncModeButtons(): void {

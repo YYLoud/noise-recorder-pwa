@@ -19,6 +19,27 @@
         <strong>🌙 黑屏省電待機中</strong>
         <span>錄影與突波監測持續運作中・連點兩下畫面任意處即可喚醒</span>
       </div>
+      <div id="standby-controls" class="standby-controls">
+        <button id="btn-standby-brightness-toggle" type="button" class="standby-ctrl-btn">
+          🔆 系統螢幕亮度：<span id="standby-brightness-val">--%</span>
+        </button>
+        <div id="standby-brightness-panel" class="standby-brightness-panel" hidden>
+          <div class="standby-brightness-row">
+            <button id="btn-standby-bright-down" type="button" class="standby-step-btn" aria-label="調暗螢幕">－</button>
+            <input id="standby-brightness-slider" type="range" min="1" max="100" step="1" value="50" />
+            <button id="btn-standby-bright-up" type="button" class="standby-step-btn" aria-label="調亮螢幕">＋</button>
+          </div>
+          <div class="standby-presets-row">
+            <button type="button" class="standby-preset-btn" data-bright="1">最暗</button>
+            <button type="button" class="standby-preset-btn" data-bright="25">25%</button>
+            <button type="button" class="standby-preset-btn" data-bright="50">50%</button>
+            <button type="button" class="standby-preset-btn" data-bright="100">最亮</button>
+          </div>
+          <button id="btn-standby-write-settings" type="button" class="standby-perm-btn">
+            🔓 授權同步控制手機系統亮度
+          </button>
+        </div>
+      </div>
     </div>
 
     <div id="app-shell">
@@ -87,6 +108,11 @@
                 hidden
               />
             </div>
+
+            <label class="toggle-row" for="toggle-db-watermark">
+              <input id="toggle-db-watermark" type="checkbox" checked />
+              <span>📊 影片浮水印顯示分貝數值與分貝計波形</span>
+            </label>
 
             <div class="mode-selector">
               <span class="field-label">錄影存檔模式</span>
@@ -165,6 +191,16 @@
                 </div>
                 <input id="delta-db-slider" type="range" min="5" max="35" step="1" value="12" />
               </div>
+            </div>
+
+            <div class="location-profile-bar">
+              <div class="location-profile-info">
+                <strong id="profile-location-name">📍 廁所洗手台</strong>
+                <span id="profile-save-status" class="muted-text">尚未儲存此位置專屬閾值</span>
+              </div>
+              <button id="btn-save-location-profile" type="button" class="btn btn-sm btn-secondary">
+                💾 儲存此位置閾值設定
+              </button>
             </div>
           </div>
 

@@ -2,6 +2,13 @@ export type RecordingMode = 'continuous' | 'event';
 export type ResolutionPreset = '360p' | '240p';
 export type FacingMode = 'environment' | 'user';
 
+export interface LocationThresholdProfile {
+  thresholdDb: number;
+  deltaThresholdDb: number;
+  calibrationOffsetDb: number;
+  savedAt: number;
+}
+
 export interface AppSettings {
   locationLabel: string;
   recordingMode: RecordingMode;
@@ -17,6 +24,8 @@ export interface AppSettings {
   autoSegmentMinutes: number;
   screenBrightness: number;
   facingMode: FacingMode;
+  showDbWatermark: boolean;
+  locationProfiles: Record<string, LocationThresholdProfile>;
 }
 
 export interface NoiseEvent {
@@ -83,4 +92,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoSegmentMinutes: 30,
   screenBrightness: 100,
   facingMode: 'environment',
+  showDbWatermark: true,
+  locationProfiles: {},
 };

@@ -7,10 +7,14 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Resources;
+import android.database.ContentObserver;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.print.PrintAttributes;
 import android.print.PrintDocumentAdapter;
@@ -52,6 +56,60 @@ public class NoiseNativePlugin extends Plugin {
 
     private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private WebView activePrintWebView;
+    private ContentObserver brightnessObserver;
+
+    @Override
+    public void load() {
+        super.load();
+        registerBrightnessObserver();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        unregisterBrightnessObserver();
+        super.handleOnDestroy();
+    }
+
+    private void registerBrightnessObserver() {
+        if (brightnessObserver != null) return;
+        Context context = getContext();
+        if (context == null) return;
+        brightnessObserver = new ContentObserver(new Handler(Looper.getMainLooper())) {
+            @Override
+            public void onChange(boolean selfChange) {
+                super.onChange(selfChange);
+                emitSystemBrightnessChanged();
+            }
+        };
+        try {
+            context.getContentResolver().registerContentObserver(
+                Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS),
+                false,
+                brightnessObserver
+            );
+        } catch (Exception ignored) {
+            // Ignore on restricted ROMs
+        }
+    }
+
+    private void unregisterBrightnessObserver() {
+        if (brightnessObserver == null) return;
+        try {
+            getContext().getContentResolver().unregisterContentObserver(brightnessObserver);
+        } catch (Exception ignored) {
+            // Ignore
+        }
+        brightnessObserver = null;
+    }
+
+    private void emitSystemBrightnessChanged() {
+        Context context = getContext();
+        if (context == null) return;
+        JSObject data = new JSObject();
+        data.put("brightness", readSystemBrightnessPct(context));
+        data.put("canWriteSettings", canWriteSystemSettings(context));
+        notifyListeners("systemBrightnessChanged", data);
+    }
 
     @PluginMethod
     public void ensurePermissions(PluginCall call) {
@@ -147,10 +205,12 @@ public class NoiseNativePlugin extends Plugin {
     public void setWindowBrightness(PluginCall call) {
         Double val = call.getDouble("brightness", -1.0);
         final float brightness = val != null ? val.floatValue() : -1.0f;
-        if (getActivity() == null) {
-            call.resolve();
-            return;
-        }
+        applyWindowBrightness(brightness);
+        call.resolve();
+    }
+
+    private void applyWindowBrightness(float brightness) {
+        if (getActivity() == null) return;
         getActivity().runOnUiThread(() -> {
             Window window = getActivity().getWindow();
             if (window == null) return;
@@ -162,7 +222,101 @@ public class NoiseNativePlugin extends Plugin {
             }
             window.setAttributes(lp);
         });
-        call.resolve();
+    }
+
+    private boolean canWriteSystemSettings(Context context) {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.System.canWrite(context);
+    }
+
+    private int getMaxScreenBrightness(Context context) {
+        try {
+            Resources res = context.getResources();
+            int id = res.getIdentifier("config_screenBrightnessSettingMaximum", "integer", "android");
+            if (id != 0) {
+                int maxVal = res.getInteger(id);
+                if (maxVal >= 255) return maxVal;
+            }
+        } catch (Exception ignored) {
+            // Fallback to 255
+        }
+        return 255;
+    }
+
+    private int readSystemBrightnessPct(Context context) {
+        int raw = Settings.System.getInt(
+            context.getContentResolver(),
+            Settings.System.SCREEN_BRIGHTNESS,
+            128
+        );
+        int maxVal = getMaxScreenBrightness(context);
+        if (raw > maxVal) {
+            maxVal = raw <= 1023 ? 1023 : 4095;
+        }
+        return Math.max(1, Math.min(100, Math.round((raw * 100f) / maxVal)));
+    }
+
+    @PluginMethod
+    public void getSystemBrightness(PluginCall call) {
+        Context context = getContext();
+        JSObject ret = new JSObject();
+        ret.put("brightness", readSystemBrightnessPct(context));
+        ret.put("canWriteSettings", canWriteSystemSettings(context));
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void setSystemBrightness(PluginCall call) {
+        Context context = getContext();
+        int pct = Math.max(1, Math.min(100, call.getInt("brightness", 50)));
+        boolean canWrite = canWriteSystemSettings(context);
+        boolean syncedSystem = false;
+
+        if (canWrite) {
+            try {
+                ContentResolver resolver = context.getContentResolver();
+                Settings.System.putInt(
+                    resolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+                );
+                int maxVal = getMaxScreenBrightness(context);
+                int raw = Math.max(1, Math.min(maxVal, Math.round((pct / 100f) * maxVal)));
+                Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, raw);
+                // Let window track system brightness directly
+                applyWindowBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE);
+                syncedSystem = true;
+            } catch (Exception ignored) {
+                syncedSystem = false;
+            }
+        }
+
+        if (!syncedSystem) {
+            applyWindowBrightness(Math.max(0.01f, pct / 100f));
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("brightness", pct);
+        ret.put("syncedSystem", syncedSystem);
+        ret.put("canWriteSettings", canWrite);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void requestWriteSettingsPermission(PluginCall call) {
+        Context context = getContext();
+        boolean canWrite = canWriteSystemSettings(context);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && getActivity() != null) {
+            try {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS);
+                intent.setData(Uri.parse("package:" + context.getPackageName()));
+                getActivity().startActivity(intent);
+            } catch (Exception ignored) {
+                // Ignore if device vendor blocks settings intent
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("canWriteSettings", canWrite);
+        call.resolve(ret);
     }
 
     @PluginMethod

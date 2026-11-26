@@ -10,6 +10,17 @@ export interface NativeBatteryStatus {
   ignoringBatteryOptimizations: boolean;
 }
 
+export interface NativeSystemBrightnessStatus {
+  brightness: number;
+  canWriteSettings: boolean;
+}
+
+export interface NativeSetBrightnessResult {
+  brightness: number;
+  syncedSystem: boolean;
+  canWriteSettings: boolean;
+}
+
 interface NoiseNativePluginInterface {
   ensurePermissions(): Promise<NativePermissionStatus>;
   startForegroundProtection(opts: { title: string; body: string }): Promise<{ started: boolean }>;
@@ -17,6 +28,9 @@ interface NoiseNativePluginInterface {
   stopForegroundProtection(): Promise<void>;
   setKeepScreenOn(opts: { enabled: boolean }): Promise<void>;
   setWindowBrightness(opts: { brightness: number }): Promise<void>;
+  getSystemBrightness(): Promise<NativeSystemBrightnessStatus>;
+  setSystemBrightness(opts: { brightness: number }): Promise<NativeSetBrightnessResult>;
+  requestWriteSettingsPermission(): Promise<{ canWriteSettings: boolean }>;
   saveOrShareFile(opts: {
     filename: string;
     mimeType: string;
@@ -32,6 +46,13 @@ interface CapacitorRuntime {
   isNativePlatform?: () => boolean;
   getPlatform?: () => string;
   nativePromise?: <T = unknown>(pluginName: string, methodName: string, options?: unknown) => Promise<T>;
+  nativeCallback?: (
+    pluginName: string,
+    methodName: string,
+    options: unknown,
+    callback: (data: unknown, err?: unknown) => void,
+  ) => string | null;
+  toNative?: (pluginName: string, methodName: string, options?: unknown) => void;
   Plugins?: Record<string, unknown>;
 }
 
@@ -131,6 +152,66 @@ class AndroidBridge {
     } catch {
       // Ignore
     }
+  }
+
+  public async getSystemBrightness(): Promise<NativeSystemBrightnessStatus> {
+    if (!this.isAndroidApp()) {
+      return { brightness: 50, canWriteSettings: true };
+    }
+    try {
+      return await callNative('getSystemBrightness');
+    } catch {
+      return { brightness: 50, canWriteSettings: false };
+    }
+  }
+
+  public async setSystemBrightness(brightnessPct: number): Promise<NativeSetBrightnessResult> {
+    const clamped = Math.max(1, Math.min(100, Math.round(brightnessPct)));
+    if (!this.isAndroidApp()) {
+      return { brightness: clamped, syncedSystem: false, canWriteSettings: true };
+    }
+    try {
+      return await callNative('setSystemBrightness', { brightness: clamped });
+    } catch {
+      return { brightness: clamped, syncedSystem: false, canWriteSettings: false };
+    }
+  }
+
+  public async requestWriteSettingsPermission(): Promise<boolean> {
+    if (!this.isAndroidApp()) return true;
+    try {
+      const res = await callNative('requestWriteSettingsPermission');
+      return Boolean(res?.canWriteSettings);
+    } catch {
+      return false;
+    }
+  }
+
+  public onSystemBrightnessChange(
+    listener: (status: NativeSystemBrightnessStatus) => void,
+  ): () => void {
+    const cap = getCapacitor();
+    if (!this.isAndroidApp() || !cap?.nativeCallback) {
+      return () => {};
+    }
+    const callbackId = cap.nativeCallback(
+      'NoiseNative',
+      'addListener',
+      { eventName: 'systemBrightnessChanged' },
+      (data) => {
+        if (data && typeof data === 'object') {
+          listener(data as NativeSystemBrightnessStatus);
+        }
+      },
+    );
+    return () => {
+      if (callbackId && cap.toNative) {
+        cap.toNative('NoiseNative', 'removeListener', {
+          eventName: 'systemBrightnessChanged',
+          callbackId,
+        });
+      }
+    };
   }
 
   public async saveOrShareFile(

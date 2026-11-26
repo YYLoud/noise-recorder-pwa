@@ -145,8 +145,12 @@ export class PowerSaver {
     }
   }
 
-  private handleDoubleTapWake = (): void => {
+  private handleDoubleTapWake = (e: MouseEvent): void => {
     if (!this.blackoutActive) return;
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('#standby-controls')) {
+      return;
+    }
     const now = Date.now();
     if (now - this.lastTapTime < 380) {
       this.setBlackoutStandby(false);

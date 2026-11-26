@@ -210,24 +210,30 @@ export class CanvasCompositor {
     this.ctx.fillText(loc.slice(0, 22), w - Math.round(12 * s), Math.round(41 * s));
     this.ctx.textAlign = 'left';
 
-    // 3. Spike Alert Banner + Red Frame
+    // 3. Red border frame always flashes on noise spike; dB alert banner only when dB watermark is enabled
     if (spikeBannerVisible) {
       this.ctx.strokeStyle = '#ef4444';
       this.ctx.lineWidth = Math.max(3, Math.round(5 * s));
       this.ctx.strokeRect(2, 2, w - 4, h - 4);
 
-      const alertW = Math.round(310 * s);
-      const alertH = Math.round(32 * s);
-      const alertX = w - alertW - Math.round(12 * s);
-      const alertY = topBarH + Math.round(10 * s);
-      this.ctx.fillStyle = 'rgba(220, 38, 38, 0.92)';
-      this.ctx.fillRect(alertX, alertY, alertW, alertH);
+      if (this.settings.showDbWatermark) {
+        const alertW = Math.round(310 * s);
+        const alertH = Math.round(32 * s);
+        const alertX = w - alertW - Math.round(12 * s);
+        const alertY = topBarH + Math.round(10 * s);
+        this.ctx.fillStyle = 'rgba(220, 38, 38, 0.92)';
+        this.ctx.fillRect(alertX, alertY, alertW, alertH);
 
-      this.ctx.fillStyle = '#ffffff';
-      this.ctx.font = `700 ${Math.round(13 * s)}px system-ui, -apple-system, sans-serif`;
-      const peakVal = Math.max(displayDb, this.telemetry.lastSpikePeakDb).toFixed(1);
-      const deltaVal = Math.max(0, this.telemetry.lastSpikeDeltaDb).toFixed(1);
-      this.ctx.fillText(`⚠ 偵測到突發巨響！${peakVal} dB (+${deltaVal})`, alertX + Math.round(10 * s), alertY + Math.round(21 * s));
+        this.ctx.fillStyle = '#ffffff';
+        this.ctx.font = `700 ${Math.round(13 * s)}px system-ui, -apple-system, sans-serif`;
+        const peakVal = Math.max(displayDb, this.telemetry.lastSpikePeakDb).toFixed(1);
+        const deltaVal = Math.max(0, this.telemetry.lastSpikeDeltaDb).toFixed(1);
+        this.ctx.fillText(`⚠ 偵測到突發巨響！${peakVal} dB (+${deltaVal})`, alertX + Math.round(10 * s), alertY + Math.round(21 * s));
+      }
+    }
+
+    if (!this.settings.showDbWatermark) {
+      return;
     }
 
     // 4. Bottom acoustic telemetry HUD + live waveform graph
